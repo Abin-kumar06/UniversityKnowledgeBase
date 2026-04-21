@@ -67,6 +67,18 @@ class DocMetadata(BaseModel):
         self.department = self.department.upper().strip()
         return self
 
+    def to_chroma_dict(self) -> dict:
+        """Flatten metadata into a format suitable for ChromaDB."""
+        d = self.model_dump(exclude_none=True)
+        # ChromaDB values must be str, int, float, or bool
+        for k, v in list(d.items()):
+            if isinstance(v, dict):
+                import json
+                d[k] = json.dumps(v)
+            elif v is None:
+                del d[k]
+        return d
+
 
 # ---------------------------------------------------------------------------
 # AI Classification Result

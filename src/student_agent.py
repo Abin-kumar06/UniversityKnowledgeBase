@@ -68,8 +68,10 @@ class StudentAgent:
     def _node_respond(self, state: StudentState) -> Dict[str, Any]:
         """Generate a natural language answer if LLM is available."""
         api_key = os.getenv("GROQ_API_KEY")
-        if not api_key or not state["results"]:
-            return {"answer": None}
+        if not api_key:
+            return {"answer": "I cannot answer right now because the AI service is not configured (missing API key)."}
+        if not state["results"]:
+            return {"answer": "I couldn't find any relevant documents in the Knowledge Base to answer your question."}
 
         try:
             llm = ChatOpenAI(

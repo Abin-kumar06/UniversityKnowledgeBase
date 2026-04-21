@@ -40,6 +40,23 @@ from src.schemas import DocMetadata, SearchFilter, AIClassificationResult
 from src.utils import suggest_metadata_from_filename
 from src.student_agent import StudentAgent
 from src.ai_classifier import classify_uploaded_file
+from src.ui_helpers import (
+    render_source_citation,
+    render_onboarding_banner,
+    render_submission_pipeline,
+    render_kb_health_pill,
+)
+from src.analytics import (
+    compute_dept_distribution,
+    compute_doc_type_distribution,
+    compute_verification_rate,
+    compute_priority_breakdown,
+    compute_access_split,
+    compute_year_distribution,
+    get_pending_queue_count,
+    get_recent_sources,
+)
+from src.demo_data import seed_demo_kb, reset_demo_kb
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -686,6 +703,72 @@ st.markdown(
     .diff-contrib { color: #fbbf24; background: rgba(251,191,36,0.1); padding: 1px 8px; border-radius: 4px; }
     .diff-match  { color: #34d399; font-size: 0.72rem; }
     .diff-mismatch { color: #f87171; font-size: 0.72rem; }
+
+    /* ── Pulse Animation ──────────────────────────────────────────────── */
+    @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50%       { opacity: 0.35; }
+    }
+
+    /* ── Analytics Cards ──────────────────────────────────────────────── */
+    .analytics-kpi {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 18px 16px;
+        text-align: center;
+        position: relative;
+        overflow: hidden;
+    }
+    .analytics-kpi::after {
+        content: '';
+        position: absolute;
+        bottom: 0; left: 0; right: 0;
+        height: 2px;
+        background: linear-gradient(90deg, transparent, var(--accent-blue), transparent);
+        opacity: 0.5;
+    }
+    .analytics-kpi-number {
+        font-family: var(--font-display);
+        font-size: 2rem;
+        font-weight: 700;
+        color: var(--accent-blue);
+        line-height: 1;
+        margin-bottom: 5px;
+    }
+    .analytics-kpi-label {
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+    }
+
+    /* ── Verification Bar ─────────────────────────────────────────────── */
+    .ver-bar-wrap {
+        background: var(--bg-elevated);
+        border-radius: 4px;
+        height: 7px;
+        overflow: hidden;
+        margin-top: 4px;
+    }
+    .ver-bar-fill {
+        height: 100%;
+        border-radius: 4px;
+        background: linear-gradient(90deg, #34d399, #14b8a6);
+        transition: width 0.5s ease;
+    }
+
+    /* ── Sample Prompt Buttons ────────────────────────────────────────── */
+    .sample-prompt-label {
+        font-size: 0.73rem;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        margin-bottom: 8px;
+        font-family: var(--font-body);
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -862,6 +945,9 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
 
+    # ── KB Health Pill ───────────────────────────────────────────────────
+    render_kb_health_pill(stats.total_chunks)
+
     st.markdown('<hr class="sidebar-divider">', unsafe_allow_html=True)
 
     st.markdown('<hr class="sidebar-divider">', unsafe_allow_html=True)
@@ -949,11 +1035,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# First-run onboarding guide (shows when KB is empty)
+render_onboarding_banner(is_empty=(stats.total_chunks == 0))
+
 # ═══════════════════════════════════════════════════════════════════════════
 # TABS
 # ═══════════════════════════════════════════════════════════════════════════
 
-tab_labels = ["  🎓  Student Search  "]
+tab_labels = ["  🎓  Student Search  ", "  📈  Analytics  "]
 is_admin = st.session_state.get("is_admin", False)
 is_contributor = st.session_state.get("is_contributor", False)
 
@@ -964,14 +1053,15 @@ if is_admin:
     tab_labels += ["  🛠️  Admin Panel  ", "  🤖  AI Agent  "]
 
 tabs = st.tabs(tab_labels)
-tab_student = tabs[0]
+tab_student    = tabs[0]
+tab_analytics  = tabs[1]  # always present
 
 # Mapping tabs to labels
 tab_contributor = None
 tab_admin = None
 tab_agent = None
 
-current_idx = 1
+current_idx = 2  # Analytics occupies index 1
 if is_contributor:
     tab_contributor = tabs[current_idx]
     current_idx += 1
@@ -1020,11 +1110,41 @@ with tab_student:
             if "results" in msg and msg["results"]:
                 with st.expander("📚 Verified Sources"):
                     for i, chunk in enumerate(msg["results"], 1):
-                        st.markdown(f"**Source {i}:** {chunk.metadata.get('source_file')}")
-                        st.caption(chunk.content[:400] + "...")
+                        render_source_citation(
+                            rank=i,
+                            source_file=chunk.metadata.get("source_file", "Unknown"),
+                            content_snippet=chunk.content,
+                            verification_status=chunk.metadata.get("verification_status", "pending"),
+                            year=chunk.metadata.get("year", 0),
+                            dept=chunk.metadata.get("department", ""),
+                            access=chunk.metadata.get("access", "public"),
+                            score=chunk.score,
+                        )
+
+    # ── Sample Prompt Buttons (shown when chat is empty) ───────────────────
+    _SAMPLE_QUERIES = [
+        ("📋", "What are the exam attendance rules?"),
+        ("📘", "What is the fee structure for CSE?"),
+        ("📅", "What were the 2023 circular updates?"),
+        ("🎓", "What documents are required for graduation?"),
+    ]
+    if not st.session_state.student_messages:
+        st.markdown('<div class="sample-prompt-label">Try asking</div>', unsafe_allow_html=True)
+        _p_cols = st.columns(2)
+        for _pi, (_picon, _ptext) in enumerate(_SAMPLE_QUERIES):
+            if _p_cols[_pi % 2].button(
+                f"{_picon} {_ptext}",
+                key=f"_sample_q_{_pi}",
+                use_container_width=True,
+            ):
+                st.session_state["_ux_pending_query"] = _ptext
+                st.rerun()
+
+    # Handle pending prompt from sample button
+    _pending = st.session_state.pop("_ux_pending_query", None)
 
     # Chat Input
-    if user_query := st.chat_input("Ask about rules, policies, or campus life..."):
+    if user_query := st.chat_input("Ask about rules, policies, or campus life...") or _pending:
         st.session_state.student_messages.append({"role": "user", "content": user_query})
         with st.chat_message("user"):
             st.markdown(user_query)
@@ -1051,8 +1171,16 @@ with tab_student:
                 if results:
                     with st.expander("📚 Verified Sources"):
                         for i, chunk in enumerate(results, 1):
-                            st.markdown(f"**Source {i}:** {chunk.metadata.get('source_file')}")
-                            st.caption(chunk.content[:400] + "...")
+                            render_source_citation(
+                                rank=i,
+                                source_file=chunk.metadata.get("source_file", "Unknown"),
+                                content_snippet=chunk.content,
+                                verification_status=chunk.metadata.get("verification_status", "pending"),
+                                year=chunk.metadata.get("year", 0),
+                                dept=chunk.metadata.get("department", ""),
+                                access=chunk.metadata.get("access", "public"),
+                                score=chunk.score,
+                            )
                 
                 st.session_state.student_messages.append({
                     "role": "assistant", 
@@ -1068,6 +1196,78 @@ with tab_student:
             st.session_state.student_messages = []
             st.session_state.student_history = []
             st.rerun()
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TAB: ANALYTICS
+# ═══════════════════════════════════════════════════════════════════════════
+
+with tab_analytics:
+    st.markdown(
+        '<div class="section-heading">System Health & Analytics</div>'
+        '<div class="section-caption">Real-time overview of the University Knowledge Base.</div>',
+        unsafe_allow_html=True,
+    )
+    
+    _all_meta = get_store().get_all_metadata()
+    _stats = get_store().get_stats()
+    
+    a1, a2, a3, a4 = st.columns(4)
+    with a1:
+        st.markdown(
+            f'<div class="analytics-kpi"><div class="analytics-kpi-number">{_stats.total_chunks}</div>'
+            f'<div class="analytics-kpi-label">Total Chunks</div></div>', unsafe_allow_html=True
+        )
+    with a2:
+        st.markdown(
+            f'<div class="analytics-kpi"><div class="analytics-kpi-number">{_stats.unique_sources}</div>'
+            f'<div class="analytics-kpi-label">Unique Sources</div></div>', unsafe_allow_html=True
+        )
+    with a3:
+        _pending_cnt = get_pending_queue_count(_all_meta)
+        st.markdown(
+            f'<div class="analytics-kpi"><div class="analytics-kpi-number">{_pending_cnt}</div>'
+            f'<div class="analytics-kpi-label">Pending Review</div></div>', unsafe_allow_html=True
+        )
+    with a4:
+        _ver_rate = compute_verification_rate(_all_meta) * 100
+        st.markdown(
+            f'<div class="analytics-kpi"><div class="analytics-kpi-number">{_ver_rate:.0f}%</div>'
+            f'<div class="analytics-kpi-label">Verified Data</div></div>', unsafe_allow_html=True
+        )
+        
+    st.markdown("<br>", unsafe_allow_html=True)
+    ac1, ac2 = st.columns(2)
+    with ac1:
+        st.markdown("#### 🏢 Department Coverage")
+        dept_dist = compute_dept_distribution(_all_meta)
+        if dept_dist:
+            st.bar_chart(pd.DataFrame(list(dept_dist.items()), columns=["Dept", "Chunks"]).set_index("Dept"))
+        else:
+            st.info("No department data available.")
+            
+    with ac2:
+        st.markdown("#### 📄 Document Types")
+        type_dist = compute_doc_type_distribution(_all_meta)
+        if type_dist:
+            st.bar_chart(pd.DataFrame(list(type_dist.items()), columns=["Type", "Chunks"]).set_index("Type"))
+        else:
+            st.info("No document type data available.")
+            
+    st.markdown("---")
+    st.markdown("#### 🕒 Recent Ingestions")
+    recent = get_recent_sources(_all_meta, limit=5)
+    if recent:
+        for rm in recent:
+            st.markdown(f"- **{rm.get('source_file')}** ({rm.get('department')}) — {rm.get('uploaded_time', 'Unknown')[:10]}")
+    else:
+        st.info("No recent ingestions.")
+        
+    st.markdown(
+        '<div style="margin-top:20px;padding:15px;background:var(--bg-elevated);border-radius:var(--radius-md);border:1px dashed var(--border);color:var(--text-muted);font-size:0.8rem">'
+        '<strong># [EXTENSION_POINT: RoleBasedAccessControl]</strong> — Future: display query volume per role here.<br>'
+        '<strong># [EXTENSION_POINT: BulkIngestionMonitoring]</strong> — Future: display latest bulk job statuses here.'
+        '</div>', unsafe_allow_html=True
+    )
 
 # ═══════════════════════════════════════════════════════════════════════════
 # TAB: CONTRIBUTOR PORTAL
@@ -1090,6 +1290,8 @@ if tab_contributor:
         if c_file:
             if "cont_ai_result" not in st.session_state or st.session_state.get("cont_prev_file") != c_file.name:
                 with st.spinner("🤖 AI is analysing your document…"):
+                    # [EXTENSION_POINT: SmartMetadataRecommendation]
+                    # Future: allow MetadataRecommender.suggest(c_file) to override or augment this
                     ai_raw = classify_uploaded_file(c_file)
                     st.session_state.cont_ai_result = AIClassificationResult.from_dict(ai_raw)
                     st.session_state.cont_ai_raw    = ai_raw
@@ -1151,6 +1353,7 @@ if tab_contributor:
                     res = get_agent().upsert_doc(tmp_path, metadata)
                     os.unlink(tmp_path)
                     st.success("✅ Submitted! Your document is now in the admin review queue.")
+                    render_submission_pipeline("pending")
                     for k in ["cont_ai_result", "cont_ai_raw", "cont_prev_file"]:
                         st.session_state.pop(k, None)
                     st.cache_resource.clear()
@@ -1190,12 +1393,33 @@ if tab_admin:
 
             if s.doc_type_counts:
                 st.markdown(
-                    '<div style="margin-top:16px;font-size:0.8rem;font-weight:600;'
+                    '<div style="margin-top:18px;font-size:0.75rem;font-weight:600;'
                     'color:var(--text-muted);text-transform:uppercase;letter-spacing:0.07em;'
-                    'margin-bottom:6px">Doc Type Breakdown</div>',
+                    'margin-bottom:8px">Doc Type Distribution</div>',
                     unsafe_allow_html=True,
                 )
-                st.json(s.doc_type_counts)
+                _dt_df = pd.DataFrame(
+                    list(s.doc_type_counts.items()),
+                    columns=["Document Type", "Chunks"]
+                ).set_index("Document Type")
+                st.bar_chart(_dt_df, use_container_width=True, height=160)
+
+            # Verification rate progress bar
+            if s.total_chunks > 0:
+                _ver_rate = s.verified_chunks / s.total_chunks
+                st.markdown(
+                    f'<div style="margin-top:14px">'
+                    f'<div style="display:flex;justify-content:space-between;'
+                    f'font-size:0.75rem;color:var(--text-muted);margin-bottom:4px">'
+                    f'<span>Verification Coverage</span>'
+                    f'<span style="color:#34d399;font-weight:600">'
+                    f'{s.verified_chunks}/{s.total_chunks} chunks ({_ver_rate*100:.0f}%)</span>'
+                    f'</div>'
+                    f'<div class="ver-bar-wrap">'
+                    f'<div class="ver-bar-fill" style="width:{_ver_rate*100:.1f}%"></div>'
+                    f'</div></div>',
+                    unsafe_allow_html=True,
+                )
 
             if st.button("🔄  Refresh Stats", key="refresh_stats"):
                 st.cache_resource.clear()
@@ -1397,6 +1621,8 @@ if tab_admin:
                     # Prepare temporary files
                     temp_paths = []
                     for f in bulk_files:
+                        # [EXTENSION_POINT: BulkIngestionMonitoring]
+                        # Future: BulkMonitor.emit(job_id, f.name, "processing")
                         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(f.name).suffix) as tmp:
                             tmp.write(f.read())
                             temp_paths.append(tmp.name)
@@ -1533,7 +1759,7 @@ if tab_admin:
             else:
                 df = pd.DataFrame(all_meta)
 
-                dl1, dl2 = st.columns(2)
+                dl1, dl2, dl3 = st.columns(3)
                 with dl1:
                     st.download_button(
                         "⬇️  Download JSON",
@@ -1550,6 +1776,35 @@ if tab_admin:
                         data=csv_buf.getvalue().encode(),
                         file_name="kb_metadata_backup.csv",
                         mime="text/csv",
+                        use_container_width=True,
+                    )
+                with dl3:
+                    _s2 = get_store().get_stats()
+                    _md_lines = [
+                        "# University Knowledge Base — Status Report",
+                        f"**Generated:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+                        "",
+                        "## Summary",
+                        "| Metric | Value |",
+                        "|---|---|",
+                        f"| Total Chunks | {_s2.total_chunks} |",
+                        f"| Unique Sources | {_s2.unique_sources} |",
+                        f"| Topics | {len(_s2.unique_topics)} |",
+                        f"| Departments | {len(_s2.unique_departments)} |",
+                        f"| Year Range | {_s2.year_range[0]} – {_s2.year_range[1]} |",
+                        f"| Verified Chunks | {_s2.verified_chunks} |",
+                        "",
+                        "## Document Types",
+                    ] + [f"- **{dt}**: {cnt} chunks" for dt, cnt in _s2.doc_type_counts.items()]
+                    _md_lines += [
+                        "",
+                        "## Topics",
+                    ] + [f"- `{t}`" for t in _s2.unique_topics]
+                    st.download_button(
+                        "⬇️  Download MD Report",
+                        data="\n".join(_md_lines).encode(),
+                        file_name="kb_status_report.md",
+                        mime="text/markdown",
                         use_container_width=True,
                     )
 
@@ -1786,7 +2041,36 @@ if tab_admin:
                                 st.warning(f"Rejected and deleted `{src}`.")
                                 st.cache_resource.clear()
                                 st.rerun()
-        # ── H: Automated Deduplication Sweep ─────────────────────────────────
+        # ── I: Demo Data Seeding ──────────────────────────────────────────────
+        with st.expander("🧪  Demo Data Seeding", expanded=(s.total_chunks == 0)):
+            st.markdown(
+                '<div class="section-caption">'
+                "Load sample university circulars and handbooks to instantly preview the system's capabilities. "
+                "Perfect for first-time setup or demonstrations."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            
+            dd1, dd2 = st.columns(2)
+            with dd1:
+                if st.button("📥 Load Sample Data", type="primary", use_container_width=True):
+                    with st.spinner("Seeding demo data from `data/`..."):
+                        report = seed_demo_kb(get_store())
+                    if "❌" in report and "✅" not in report:
+                        st.error(report)
+                    else:
+                        st.success(report)
+                        st.cache_resource.clear()
+                        st.rerun()
+            with dd2:
+                if st.button("🗑️ Reset Sample Data", use_container_width=True):
+                    with st.spinner("Removing demo data..."):
+                        report = reset_demo_kb(get_store())
+                    st.success(report)
+                    st.cache_resource.clear()
+                    st.rerun()
+
+        # ── J: Automated Deduplication Sweep ─────────────────────────────────
         with st.expander("🧹  Automated Deduplication Sweep", expanded=False):
             st.markdown(
                 '<div class="section-caption">'
@@ -1797,6 +2081,8 @@ if tab_admin:
             )
             if st.button("🚀  Run Duplicate Sweep", type="primary", key="sweep_btn"):
                 with st.spinner("Sweeping for duplicates…"):
+                    # [EXTENSION_POINT: DuplicateConflictEngine]
+                    # Future: replace this basic sweep with ConflictEngine.full_scan()
                     from src.admin_agent import _auto_deduplicate
                     report = _auto_deduplicate(agent._store)
                 
